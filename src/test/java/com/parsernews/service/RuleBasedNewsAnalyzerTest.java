@@ -58,6 +58,47 @@ class RuleBasedNewsAnalyzerTest {
         assertThat(result.score()).isGreaterThan(0);
     }
 
+    // Real announcements the nightly audit caught in the discard pile. All are early-stage buyouts
+    // of US-listed targets that scored 0: the keywords matched but the confirmation gate rejected
+    // them, because a terse aggregator headline states the deal value or "$N/share" rather than the
+    // long forms the gate knew ("per share", "shareholders").
+    @Test
+    void detectsBuyoutsAnnouncedInTerseAggregatorHeadlines() {
+        String[] headlines = {
+                "MiMedx to buy Sanara MedTech (Nasdaq: SMTI) in $350M merger - Stock Titan",
+                "Atkore Agrees to Be Acquired by Prysmian in $3.8 Billion Deal - Yahoo Finance",
+                "Integer to be acquired by private equity firm KKR for $5.7B - MassDevice",
+                "Lantheus to be acquired by Curium for up to $114.50/share in cash - TradingView",
+                "American Family to acquire Bowhead Specialty in $1.2 billion deal",
+                "LogicMark (LGMK) agrees to $1.31-per-share cash merger and plans to go private",
+                "UWMC Increases Two Harbors Acquisition Proposal to $12.50 Per Share for Stockholders",
+        };
+        for (String headline : headlines) {
+            AnalysisResult result = analyzer.analyze(news(headline, ""));
+            assertThat(result.status())
+                    .describedAs("should not be ignored: %s", headline)
+                    .isNotEqualTo(EventStatus.IGNORED);
+        }
+    }
+
+    // The same audit surfaced late-stage and commentary noise. Widening the gate must not sweep
+    // these in: a shareholder vote or an insider's stock being cashed out is not a new deal signal.
+    @Test
+    void stillIgnoresLateStageAndCommentaryNoise() {
+        String[] headlines = {
+                "Corebridge Financial (NYSE: CRBG) holders back Equitable merger plan - Stock Titan",
+                "Global Business Travel Group Stockholders Approve Long Lake Merger Agreement",
+                "Affinity Bancshares (AFBI) CEO cashes out stock and options at $23 per share in merger",
+                "The Paramount-Warner Bros. Discovery mega-merger and America's media dilemma",
+        };
+        for (String headline : headlines) {
+            AnalysisResult result = analyzer.analyze(news(headline, ""));
+            assertThat(result.status())
+                    .describedAs("should stay ignored: %s", headline)
+                    .isEqualTo(EventStatus.IGNORED);
+        }
+    }
+
     // Real IGNORED article: a merger of two public companies announced as "file to combine".
     // The vocabulary did not know that phrasing, and the release never says "definitive
     // agreement", so nothing marked it as a committed deal and its score was forced to 0.

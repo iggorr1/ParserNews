@@ -26,6 +26,10 @@ public class RuleBasedNewsAnalyzer {
     private static final Pattern OFFER_PRICE = Pattern.compile(
             "(?i)(?:\\$|US\\$)\\s*([0-9]+(?:\\.[0-9]+)?)\\s*(?:per share|per common share)"
     );
+    /** A deal size in dollars: "$350M", "$3.8 billion", "$5.7B" — real terms in a terse headline. */
+    private static final Pattern DEAL_VALUE = Pattern.compile(
+            "(?i)(?:\\$|us\\$)\\s*[0-9][0-9.,]*\\s*(?:b|m|bn|billion|million)\\b"
+    );
     private static final Pattern PREMIUM_PERCENT = Pattern.compile(
             "(?i)premium of\\s+([0-9]+(?:\\.[0-9]+)?)\\s*%"
     );
@@ -214,13 +218,31 @@ public class RuleBasedNewsAnalyzer {
                 // their own right — they commit to the deal without ever saying "definitive
                 // agreement" (NextEra/Dominion "file to combine" said neither, and was ignored).
                 "file to combine",
-                "merger of equals");
+                "merger of equals",
+                // Active-voice and short forms the aggregators use. "X to buy Y", a launched tender
+                // offer, a cash merger and "plans to go private" each state the deal as plainly as
+                // the long forms above; without them these announcements scored zero.
+                "to buy",
+                "to acquire",
+                "cash merger",
+                "go private",
+                "acquisition proposal")
+                || text.contains("tender offer to acquire")
+                || text.contains("tender offer for")
+                || text.contains("commencement of tender offer");
         // Aggregator headlines are terse and carry no article body, so this gate only ever sees the
         // headline. It must therefore accept the compact spellings they actually use: a hyphenated
         // "$38.50-per-share", "all-cash merger" (not just "all-cash transaction"), and a CVR — all
         // of which state shareholder consideration just as plainly as the long forms.
         boolean shareholderConsideration = text.contains("per share")
                 || text.contains("per-share")
+                // "$114.50/share" and "$50 a share" state the price as plainly as "per share".
+                || text.contains("/share")
+                || text.contains(" a share")
+                // A headline that puts a dollar figure on the deal ("in $350M merger", "$3.8
+                // Billion Deal") is stating real terms; terse aggregator headlines carry this
+                // instead of per-share language and were rejected for lack of "evidence".
+                || DEAL_VALUE.matcher(text).find()
                 || text.contains("shareholders will receive")
                 || text.contains("stockholders will receive")
                 || text.contains("cash consideration")
@@ -310,7 +332,11 @@ public class RuleBasedNewsAnalyzer {
         if (score >= watchlistThreshold) {
             return EventStatus.WATCHLIST;
         }
-        return EventStatus.IGNORED;
+        // Reaching here means the confirmation gate found both a deal commitment and concrete terms,
+        // yet the keyword total stayed low — the signature of a terse aggregator headline with no
+        // article body ("MiMedx to buy Sanara MedTech in $350M merger"). Those are real
+        // announcements, so floor them at WATCHLIST instead of discarding them over a word count.
+        return EventStatus.WATCHLIST;
     }
 
     private boolean isHighPrioritySignal(DealTerms dealTerms) {
