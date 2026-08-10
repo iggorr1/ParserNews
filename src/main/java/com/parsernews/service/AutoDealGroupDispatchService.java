@@ -43,6 +43,8 @@ public class AutoDealGroupDispatchService {
     // Deals whose news is older than this are stale — already priced in — so they are auto-ignored
     // (never sent to Telegram, and cleared out of the PENDING queue).
     private final int maxDealAgeDays;
+    // Don't re-alert the same target within this many days — suppresses follow-up-filing repeats.
+    private final int targetCooldownDays;
     private static final double MIN_PRICE_USD = 0.50;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -68,10 +70,12 @@ public class AutoDealGroupDispatchService {
             OpenAiRuntimeSettingsService openAiSettings,
             TelegramRuntimeSettingsService telegramSettings,
             @org.springframework.beans.factory.annotation.Value("${auto.dispatch.max-ai-per-run:5}") int maxAiPerRun,
-            @org.springframework.beans.factory.annotation.Value("${auto.dispatch.max-deal-age-days:14}") int maxDealAgeDays
+            @org.springframework.beans.factory.annotation.Value("${auto.dispatch.max-deal-age-days:14}") int maxDealAgeDays,
+            @org.springframework.beans.factory.annotation.Value("${auto.dispatch.target-cooldown-days:45}") int targetCooldownDays
     ) {
         this.maxAiPerRun = maxAiPerRun;
         this.maxDealAgeDays = maxDealAgeDays;
+        this.targetCooldownDays = targetCooldownDays;
         this.dealGroupingService = dealGroupingService;
         this.aiReviewService = aiReviewService;
         this.dealGroupReviewService = dealGroupReviewService;
@@ -155,10 +159,32 @@ public class AutoDealGroupDispatchService {
         if (candidates.isEmpty()) return;
         log.info("Dispatch run: {} candidate(s) after quality gate", candidates.size());
 
-        int aiRan = 0, dispatched = 0, autoIgnored = 0, pending = 0, staleIgnored = 0;
+        int aiRan = 0, dispatched = 0, autoIgnored = 0, pending = 0, staleIgnored = 0, repeatIgnored = 0;
         java.time.Instant staleCutoff = java.time.Instant.now().minus(java.time.Duration.ofDays(maxDealAgeDays));
+
+        // Target-level de-dupe: a deal announced weeks ago keeps producing new SEC filings (8-K
+        // amendments, DEFM14A, SC 14D9), each a distinct group key, so the per-key "already
+        // dispatched" check never fires and the same deal re-alerts long after the price has moved.
+        // Collect the target CIKs we have alerted on recently and suppress repeats — the point is to
+        // catch a deal once, near the announcement, not on every follow-up filing.
+        java.time.Instant cooldownCutoff = java.time.Instant.now().minus(java.time.Duration.ofDays(targetCooldownDays));
+        Set<String> recentlyAlertedTargets = reviewRepository.findByTgDispatchedAtAfter(cooldownCutoff).stream()
+                .map(r -> targetCikOf(r.getGroupKey()))
+                .filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.toCollection(java.util.HashSet::new));
+
         for (DealGroupingService.DealGroupResponse group : candidates) {
             if (alreadyDispatched(group.groupKey())) continue;
+
+            String targetCik = targetCikOf(group.groupKey());
+            if (targetCik != null && recentlyAlertedTargets.contains(targetCik)) {
+                dealGroupReviewService.update(group.groupKey(), ManualReviewStatus.IGNORED,
+                        ManualReviewReason.DUPLICATE_OR_UPDATE,
+                        "Auto-ignored by dispatch: already alerted for this target within "
+                                + targetCooldownDays + " days (follow-up filing)");
+                repeatIgnored++;
+                continue;
+            }
 
             // Freshness gate — stale announcements are already priced in. Auto-ignore them so they
             // don't reach Telegram and drop out of the PENDING queue (this also cleans up old news).
@@ -199,9 +225,29 @@ public class AutoDealGroupDispatchService {
             DealGroupingService.DealGroupResponse fresh = dealGroupingService.group(group.groupKey()).orElse(group);
             dispatchToTelegram(fresh);
             dispatched++;
+            if (targetCik != null) {
+                // Prevent a second filing for the same brand-new target dispatching later in this run.
+                recentlyAlertedTargets.add(targetCik);
+            }
         }
-        log.info("Dispatch done — sent: {}, auto-ignored: {}, stale-ignored: {}, pending AI: {}",
-                dispatched, autoIgnored, staleIgnored, pending);
+        log.info("Dispatch done — sent: {}, auto-ignored: {}, stale-ignored: {}, repeat-ignored: {}, pending AI: {}",
+                dispatched, autoIgnored, staleIgnored, repeatIgnored, pending);
+    }
+
+    private static final java.util.regex.Pattern TARGET_CIK =
+            java.util.regex.Pattern.compile("^(?:sec:|target-cik:)(\\d+)");
+
+    /**
+     * The target CIK encoded in a group key ({@code sec:CIK:accession} or {@code target-cik:CIK}),
+     * or null for keys that carry none. Follow-up filings on the same deal share this CIK while
+     * differing in accession, which is exactly what the re-alert de-dupe keys on.
+     */
+    static String targetCikOf(String groupKey) {
+        if (groupKey == null) {
+            return null;
+        }
+        java.util.regex.Matcher m = TARGET_CIK.matcher(groupKey);
+        return m.find() ? m.group(1) : null;
     }
 
     @Transactional(readOnly = true)

@@ -9,4 +9,6 @@ public interface DealGroupReviewRepository extends JpaRepository<DealGroupReview
     Optional<DealGroupReviewEntity> findByGroupKey(String groupKey);
     List<DealGroupReviewEntity> findByTgDispatchedAtIsNull();
     List<DealGroupReviewEntity> findByTgDispatchedAtIsNotNullOrderByTgDispatchedAtDesc();
+
+    List<DealGroupReviewEntity> findByTgDispatchedAtAfter(java.time.Instant since);
 }
