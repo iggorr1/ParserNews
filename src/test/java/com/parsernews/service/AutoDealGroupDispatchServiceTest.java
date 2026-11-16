@@ -23,4 +23,16 @@ class AutoDealGroupDispatchServiceTest {
         assertThat(AutoDealGroupDispatchService.targetCikOf("names:acme:widgets")).isNull();
         assertThat(AutoDealGroupDispatchService.targetCikOf(null)).isNull();
     }
+
+    @Test
+    void treatsAFallbackReviewAsProvisionalSoOpenAiCanOverrideIt() {
+        assertThat(AutoDealGroupDispatchService.isLocalFallback(
+                java.util.List.of("CVR_TERMS", OllamaAnalysisClient.FALLBACK_FLAG))).isTrue();
+    }
+
+    @Test
+    void treatsAnOpenAiReviewAsFinal() {
+        assertThat(AutoDealGroupDispatchService.isLocalFallback(java.util.List.of("CVR_TERMS"))).isFalse();
+        assertThat(AutoDealGroupDispatchService.isLocalFallback(null)).isFalse();
+    }
 }

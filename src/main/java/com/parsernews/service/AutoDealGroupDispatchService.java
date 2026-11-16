@@ -197,7 +197,15 @@ public class AutoDealGroupDispatchService {
             }
 
             DealGroupAiReviewService.AiReviewResponse aiReview = aiReviewService.latest(group.groupKey());
-            boolean hasReview = aiReview.verdict() != null && aiReview.verdict() != AiReviewVerdict.UNKNOWN;
+            // A fallback review is provisional, never final. It is kept only so the deal can be
+            // dispatched while OpenAI is down; as soon as OpenAI answers again the group is reviewed
+            // properly, and a terminal verdict can then retire it. Without this, groups the local
+            // model rejected would sit PENDING until the stale sweep and slowly fill the candidate
+            // window, crowding out new deals.
+            boolean provisionalReview = isLocalFallback(aiReview.riskFlags());
+            boolean hasReview = aiReview.verdict() != null
+                    && aiReview.verdict() != AiReviewVerdict.UNKNOWN
+                    && !provisionalReview;
 
             if (!hasReview && aiRan < maxAiPerRun) {
                 try {
@@ -215,8 +223,7 @@ public class AutoDealGroupDispatchService {
             // ... in All-Cash Transaction" release it answered LATE_STAGE_UPDATE, which is terminal
             // and would close a live deal for good. Leaving it PENDING costs nothing: the stale
             // sweep clears it later, and a human still sees it on the site.
-            boolean localVerdict = aiReview.riskFlags() != null
-                    && aiReview.riskFlags().contains(OllamaAnalysisClient.FALLBACK_FLAG);
+            boolean localVerdict = isLocalFallback(aiReview.riskFlags());
             if (verdict == null || !DISPATCH_VERDICTS.contains(verdict)) {
                 log.debug("Skipping {} — AI verdict: {}{}", group.groupKey(), verdict,
                         localVerdict ? " (local fallback — not auto-ignoring)" : "");
@@ -250,6 +257,11 @@ public class AutoDealGroupDispatchService {
      * or null for keys that carry none. Follow-up filings on the same deal share this CIK while
      * differing in accession, which is exactly what the re-alert de-dupe keys on.
      */
+    /** True when this review came from the local fallback model rather than OpenAI. */
+    static boolean isLocalFallback(java.util.List<String> riskFlags) {
+        return riskFlags != null && riskFlags.contains(OllamaAnalysisClient.FALLBACK_FLAG);
+    }
+
     static String targetCikOf(String groupKey) {
         if (groupKey == null) {
             return null;
