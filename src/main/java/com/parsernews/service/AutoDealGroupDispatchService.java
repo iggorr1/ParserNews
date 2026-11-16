@@ -210,9 +210,17 @@ public class AutoDealGroupDispatchService {
             }
 
             AiReviewVerdict verdict = aiReview.verdict();
+            // A verdict from the local fallback model may promote a deal but never bury one. The
+            // local 7B model is measurably harsher than OpenAI — on a same-day "to be Acquired by
+            // ... in All-Cash Transaction" release it answered LATE_STAGE_UPDATE, which is terminal
+            // and would close a live deal for good. Leaving it PENDING costs nothing: the stale
+            // sweep clears it later, and a human still sees it on the site.
+            boolean localVerdict = aiReview.riskFlags() != null
+                    && aiReview.riskFlags().contains(OllamaAnalysisClient.FALLBACK_FLAG);
             if (verdict == null || !DISPATCH_VERDICTS.contains(verdict)) {
-                log.debug("Skipping {} — AI verdict: {}", group.groupKey(), verdict);
-                if (TERMINAL_VERDICTS.contains(verdict)) {
+                log.debug("Skipping {} — AI verdict: {}{}", group.groupKey(), verdict,
+                        localVerdict ? " (local fallback — not auto-ignoring)" : "");
+                if (TERMINAL_VERDICTS.contains(verdict) && !localVerdict) {
                     dealGroupReviewService.update(group.groupKey(), ManualReviewStatus.IGNORED,
                             toReason(verdict), "Auto-ignored by dispatch: AI verdict " + verdict);
                     autoIgnored++;

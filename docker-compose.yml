@@ -64,6 +64,14 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
       OPENAI_ANALYSIS_MAX_INPUT_CHARS: ${OPENAI_ANALYSIS_MAX_INPUT_CHARS:-12000}
+      # Local LLM fallback for the AI review. Without it a dead OpenAI balance silences every
+      # alert: the review throws, dispatch skips the candidate, and nothing says so.
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://localhost:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b}
+      OLLAMA_FALLBACK_ENABLED: ${OLLAMA_FALLBACK_ENABLED:-true}
+      # Telegram warning when alerts go quiet while candidates are waiting.
+      AUTO_DISPATCH_HEALTH_SILENCE_HOURS: ${AUTO_DISPATCH_HEALTH_SILENCE_HOURS:-24}
+      AUTO_DISPATCH_HEALTH_REPEAT_HOURS: ${AUTO_DISPATCH_HEALTH_REPEAT_HOURS:-12}
       PARSERNEWS_AUTH_ENABLED: ${PARSERNEWS_AUTH_ENABLED:-true}
       APP_ADMIN_USERNAME: ${APP_ADMIN_USERNAME:-admin}
       APP_ADMIN_PASSWORD: ${APP_ADMIN_PASSWORD:-change-me}
@@ -85,6 +93,13 @@ services:
       SEC_FTS_SCHEDULER_INITIAL_DELAY_MS: ${SEC_FTS_SCHEDULER_INITIAL_DELAY_MS:-180000}
       SEC_FTS_SCHEDULER_FIXED_DELAY_MS: ${SEC_FTS_SCHEDULER_FIXED_DELAY_MS:-300000}
       SEC_FTS_LOOKBACK_DAYS: ${SEC_FTS_LOOKBACK_DAYS:-3}
+    logging:
+      driver: json-file
+      options:
+        # An unrotated stdout log reached 1.5 GB on the server and stopped yielding new lines, so
+        # the AI-review failures that stopped every alert were invisible for weeks.
+        max-size: "50m"
+        max-file: "3"
     volumes:
       - ./output:/app/output
       # Read-only view of the discard-pile audit's output (see the nightly audit on the LLM host),
