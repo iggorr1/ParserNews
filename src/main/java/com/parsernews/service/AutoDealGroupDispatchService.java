@@ -37,6 +37,16 @@ public class AutoDealGroupDispatchService {
             AiReviewVerdict.DUPLICATE_OR_UPDATE
     );
 
+    // The only terminal verdicts the local fallback model is trusted to act on by itself, and only
+    // when it also reports the target as not publicly traded. Both answer a checkable question —
+    // "is there a listed target here?" — rather than asking the model to judge deal stage or
+    // novelty, which is where the 7B model goes wrong. A model that says NOT_TRADABLE while
+    // reporting a tradable target is contradicting itself, so that case is left for a human.
+    private static final Set<AiReviewVerdict> LOCAL_BURIABLE_VERDICTS = Set.of(
+            AiReviewVerdict.PRIVATE_COMPANY,
+            AiReviewVerdict.NOT_TRADABLE
+    );
+
     // Max AI reviews per dispatch run. Caps OpenAI cost and per-run duration, but too low a
     // value starves throughput during a burst of deals (extras wait for the next poll cycle).
     private final int maxAiPerRun;
@@ -45,6 +55,10 @@ public class AutoDealGroupDispatchService {
     private final int maxDealAgeDays;
     // Don't re-alert the same target within this many days — suppresses follow-up-filing repeats.
     private final int targetCooldownDays;
+    // How long a provisional (local-model) review is reused before the model is asked again, when
+    // nothing else has changed. Low values burn compute re-deriving the same answer; high values
+    // only delay the upgrade to a proper review, which the primary-engine check already short-circuits.
+    private final int provisionalReviewCooldownHours;
     private static final double MIN_PRICE_USD = 0.50;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -58,6 +72,7 @@ public class AutoDealGroupDispatchService {
     private final PriceChartImageService priceChartImageService;
     private final OpenAiRuntimeSettingsService openAiSettings;
     private final TelegramRuntimeSettingsService telegramSettings;
+    private final FallbackAnalysisClient analysisClient;
 
     public AutoDealGroupDispatchService(
             DealGroupingService dealGroupingService,
@@ -69,13 +84,17 @@ public class AutoDealGroupDispatchService {
             PriceChartImageService priceChartImageService,
             OpenAiRuntimeSettingsService openAiSettings,
             TelegramRuntimeSettingsService telegramSettings,
+            FallbackAnalysisClient analysisClient,
             @org.springframework.beans.factory.annotation.Value("${auto.dispatch.max-ai-per-run:5}") int maxAiPerRun,
             @org.springframework.beans.factory.annotation.Value("${auto.dispatch.max-deal-age-days:14}") int maxDealAgeDays,
-            @org.springframework.beans.factory.annotation.Value("${auto.dispatch.target-cooldown-days:45}") int targetCooldownDays
+            @org.springframework.beans.factory.annotation.Value("${auto.dispatch.target-cooldown-days:45}") int targetCooldownDays,
+            @org.springframework.beans.factory.annotation.Value("${auto.dispatch.provisional-review-cooldown-hours:6}") int provisionalReviewCooldownHours
     ) {
         this.maxAiPerRun = maxAiPerRun;
         this.maxDealAgeDays = maxDealAgeDays;
         this.targetCooldownDays = targetCooldownDays;
+        this.provisionalReviewCooldownHours = provisionalReviewCooldownHours;
+        this.analysisClient = analysisClient;
         this.dealGroupingService = dealGroupingService;
         this.aiReviewService = aiReviewService;
         this.dealGroupReviewService = dealGroupReviewService;
@@ -207,7 +226,16 @@ public class AutoDealGroupDispatchService {
                     && aiReview.verdict() != AiReviewVerdict.UNKNOWN
                     && !provisionalReview;
 
-            if (!hasReview && aiRan < maxAiPerRun) {
+            // ...but re-running it only helps when the answer could actually come out different:
+            // either OpenAI is answering again, or new evidence joined the group. Re-reviewing
+            // unchanged evidence every two minutes produced 90 identical reviews per group per day
+            // (measured: 3259 reviews across 36 groups, ~18 GPU-hours of repeated work), because a
+            // provisional terminal verdict can neither dispatch nor retire the group. The cooldown
+            // still lets a periodic retry through, so a transient failure is not latched forever.
+            boolean rereviewWorthwhile = rereviewWorthwhile(provisionalReview, primaryEngineAvailable(),
+                    group.sortInstant(), aiReview.createdAt(), provisionalReviewCooldownHours);
+
+            if (!hasReview && rereviewWorthwhile && aiRan < maxAiPerRun) {
                 try {
                     aiReview = aiReviewService.review(group.groupKey());
                     aiRan++;
@@ -218,18 +246,23 @@ public class AutoDealGroupDispatchService {
             }
 
             AiReviewVerdict verdict = aiReview.verdict();
-            // A verdict from the local fallback model may promote a deal but never bury one. The
-            // local 7B model is measurably harsher than OpenAI — on a same-day "to be Acquired by
-            // ... in All-Cash Transaction" release it answered LATE_STAGE_UPDATE, which is terminal
-            // and would close a live deal for good. Leaving it PENDING costs nothing: the stale
-            // sweep clears it later, and a human still sees it on the site.
+            // A verdict from the local fallback model may promote a deal, but may bury one only
+            // where the question is structural rather than a judgement call. The local 7B model is
+            // measurably harsher than OpenAI — on a same-day "to be Acquired by ... in All-Cash
+            // Transaction" release it answered LATE_STAGE_UPDATE, which is terminal and would close
+            // a live deal for good. "Is the target a listed company at all?" it gets right, and
+            // refusing to act on that left 33 correctly-rejected groups (a fund tendering for its
+            // own units, a notes filing, an all-stock exchange) cycling in the queue indefinitely.
             boolean localVerdict = isLocalFallback(aiReview.riskFlags());
+            boolean localMayBury = localMayBury(verdict, aiReview.tradablePublicTarget());
+            boolean mayAutoIgnore = !localVerdict || localMayBury;
             if (verdict == null || !DISPATCH_VERDICTS.contains(verdict)) {
                 log.debug("Skipping {} — AI verdict: {}{}", group.groupKey(), verdict,
-                        localVerdict ? " (local fallback — not auto-ignoring)" : "");
-                if (TERMINAL_VERDICTS.contains(verdict) && !localVerdict) {
+                        localVerdict && !localMayBury ? " (local fallback — not auto-ignoring)" : "");
+                if (TERMINAL_VERDICTS.contains(verdict) && mayAutoIgnore) {
                     dealGroupReviewService.update(group.groupKey(), ManualReviewStatus.IGNORED,
-                            toReason(verdict), "Auto-ignored by dispatch: AI verdict " + verdict);
+                            toReason(verdict), "Auto-ignored by dispatch: AI verdict " + verdict
+                                    + (localVerdict ? " (local model, target not publicly traded)" : ""));
                     autoIgnored++;
                 } else {
                     pending++;
@@ -260,6 +293,46 @@ public class AutoDealGroupDispatchService {
     /** True when this review came from the local fallback model rather than OpenAI. */
     static boolean isLocalFallback(java.util.List<String> riskFlags) {
         return riskFlags != null && riskFlags.contains(OllamaAnalysisClient.FALLBACK_FLAG);
+    }
+
+    /**
+     * True when the primary (OpenAI) engine answered the last time it was tried, so re-reviewing a
+     * provisionally-reviewed group now would produce an authoritative verdict instead of another
+     * copy of the local model's.
+     */
+    private boolean primaryEngineAvailable() {
+        return analysisClient.lastPrimaryFailure() == null;
+    }
+
+    /**
+     * Whether asking the model again can change the answer for this group.
+     *
+     * <p>A group with no usable review yet is always reviewed. A group holding a provisional
+     * (local-model) review is only re-reviewed when the primary engine is answering again, when
+     * evidence newer than the review joined the group, or when the cooldown has elapsed — otherwise
+     * the run would re-derive a verdict it already has, which is what saturated the local GPU.
+     *
+     * @param newestEvidence the group's newest signal timestamp, which moves when evidence arrives
+     * @param reviewedAt     when the existing review was written; null means "no review to reuse"
+     */
+    static boolean rereviewWorthwhile(boolean provisionalReview, boolean primaryEngineAvailable,
+                                      java.time.Instant newestEvidence, java.time.Instant reviewedAt,
+                                      int cooldownHours) {
+        if (!provisionalReview || primaryEngineAvailable || reviewedAt == null) return true;
+        if (newestEvidence != null && newestEvidence.isAfter(reviewedAt)) return true;
+        return reviewedAt.isBefore(java.time.Instant.now().minus(java.time.Duration.ofHours(cooldownHours)));
+    }
+
+    /**
+     * Whether a terminal verdict from the local fallback model is trustworthy enough to retire the
+     * group on its own. Only the "no listed target here" verdicts qualify, and only when the model
+     * also reports the target as not publicly traded — a NOT_TRADABLE verdict alongside a tradable
+     * target is self-contradictory, so that group is left for a human.
+     */
+    static boolean localMayBury(AiReviewVerdict verdict, boolean tradablePublicTarget) {
+        // Null-guarded: a missing verdict reaches here before the caller's own null check, and
+        // Set.of(...).contains(null) throws rather than returning false.
+        return verdict != null && LOCAL_BURIABLE_VERDICTS.contains(verdict) && !tradablePublicTarget;
     }
 
     static String targetCikOf(String groupKey) {
