@@ -27,13 +27,12 @@ credentials — those prove the app is serving. `5xx` covers both the app failin
 
 ## Install
 
-Registered on the desktop machine as a Task Scheduler job running every 5 minutes:
+**Not installed anywhere yet** — by choice. It must not run on the developer's own desktop, so a
+host still has to be picked for it. The only hard requirement is that it be a machine that stays up
+when the server does not, and on a different power supply and internet connection; running it on
+the server itself recreates the exact blind spot it exists to cover.
 
-```powershell
-schtasks /Query /TN "ParserNews site watchdog" /FO LIST
-```
-
-To recreate it elsewhere:
+To register it on a Windows host:
 
 ```powershell
 $action = "powershell.exe -ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File `"C:\Projects\ParserNews\ops\watchdog\site-watchdog.ps1`""
