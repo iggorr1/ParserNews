@@ -23,6 +23,27 @@ public class RuleBasedNewsAnalyzer {
     private static final Pattern EXCHANGE_TICKER = Pattern.compile(
             "(?i)(?:NYSE\\s+American|NYSEAMERICAN|NASDAQ|NYSE|AMEX|OTCQB|OTCQX|OTC|OTCMKTS|TSX|TSXV)\\s*:\\s*([A-Z][A-Z0-9.-]{0,9})"
     );
+    /**
+     * An acquisition headline in the active voice: "<buyer> to Acquire <target>". Splits around the
+     * verb, so group(1) is the buyer's side and group(2) the target's. The buyer issues such a
+     * release and leads it with its own exchange listing, which is why the first ticker in the text
+     * cannot be assumed to be the target's here — unlike the passive "<target> to be acquired by
+     * <buyer>", where the target is the subject.
+     */
+    private static final Pattern ACTIVE_VOICE_ACQUISITION = Pattern.compile(
+            "(?i)^(.{2,160}?)\\b(?:to\\s+acquire|to\\s+buy|will\\s+acquire|acquires|buys)\\b(.*)$"
+    );
+    /** Deal vocabulary and corporate suffixes, which name no company and so identify nobody. */
+    private static final java.util.Set<String> NOT_A_COMPANY_WORD = java.util.Set.of(
+            "ANNOUNCES", "ANNOUNCED", "AGREEMENT", "DEFINITIVE", "ACQUIRE", "ACQUIRES", "ACQUISITION",
+            "MERGER", "ENTERS", "SIGNS", "AGREES", "PLANS", "INTENDS", "COMPLETES", "LAUNCHES",
+            "ALL", "CASH", "STOCK", "SHARE", "SHARES", "TRANSACTION", "DEAL", "OFFER", "TENDER",
+            "LONGTIME", "PARTNER", "OUTSTANDING", "BILLION", "MILLION", "PER", "THE", "AND", "FOR",
+            "INC", "CORP", "CORPORATION", "COMPANY", "PLC", "LTD", "LIMITED", "HOLDINGS", "GROUP",
+            "THERAPEUTICS", "SOLUTIONS", "TODAY"
+    );
+    /** How far back from a ticker to look for the name it belongs to. */
+    private static final int TICKER_NAME_WINDOW = 90;
     private static final Pattern OFFER_PRICE = Pattern.compile(
             "(?i)(?:\\$|US\\$)\\s*([0-9]+(?:\\.[0-9]+)?)\\s*(?:per share|per common share)"
     );
@@ -355,7 +376,7 @@ public class RuleBasedNewsAnalyzer {
         String text = event.fullText();
         String lower = text.toLowerCase(Locale.ROOT);
         return new DealTerms(
-                firstTicker(EXCHANGE_TICKER.matcher(text)),
+                targetTicker(event.headline(), text),
                 firstMoney(OFFER_PRICE.matcher(text)),
                 cashOrStock(lower),
                 extractAcquirer(event),
@@ -378,7 +399,59 @@ public class RuleBasedNewsAnalyzer {
         return cleanPartyName(fromFullText);
     }
 
-    private String firstTicker(Matcher matcher) {
+    /**
+     * The target's exchange ticker, or null when the text does not identify one.
+     *
+     * <p>The first exchange ticker in the text is only the target's when the target is the subject
+     * of the headline. In an active-voice headline the buyer is, and the release is its own, led by
+     * its own listing — so taking the first ticker there labelled the alert with the buyer and
+     * priced the buyer's stock: "Target: CSV Midstream Solutions Corp. ($OVV)" where OVV is
+     * Ovintiv, the acquirer, and "Target: ... Harte Hanks ($SWAG)" where SWAG is Stran. Returning
+     * null is the accurate answer and not a loss: the AI review resolves the target name against
+     * SEC's company list downstream, which is already the only source for SEC-sourced groups.
+     */
+    static String targetTicker(String headline, String fullText) {
+        String text = fullText == null ? "" : fullText;
+        Matcher activeVoice = headline == null ? null : ACTIVE_VOICE_ACQUISITION.matcher(headline);
+        if (activeVoice == null || !activeVoice.find()) {
+            // The target is the subject of the headline, so the lead ticker is the target's.
+            return firstTicker(EXCHANGE_TICKER.matcher(text));
+        }
+
+        java.util.Set<String> targetWords = companyWords(activeVoice.group(2));
+
+        // Take the first ticker introduced by a name from the target's side of the headline. Any
+        // other ticker is skipped rather than guessed at: here that is usually the buyer's, and a
+        // null ticker is resolved downstream from the target's name against SEC's company list.
+        Matcher tickers = EXCHANGE_TICKER.matcher(text);
+        while (tickers.find()) {
+            String before = text.substring(Math.max(0, tickers.start() - TICKER_NAME_WINDOW), tickers.start());
+            if (!java.util.Collections.disjoint(companyWords(before), targetWords)) {
+                return normalizeTicker(tickers.group(1));
+            }
+        }
+        return null;
+    }
+
+    /** Distinctive capitalised words of a company name, with deal vocabulary stripped out. */
+    private static java.util.Set<String> companyWords(String fragment) {
+        java.util.Set<String> words = new java.util.HashSet<>();
+        if (fragment == null) return words;
+        for (String word : fragment.split("[^A-Za-z0-9&.-]+")) {
+            String upper = word.toUpperCase(Locale.ROOT).replace(".", "");
+            boolean hasLetter = upper.chars().anyMatch(Character::isLetter);
+            if (upper.length() >= 3 && hasLetter && !NOT_A_COMPANY_WORD.contains(upper)) {
+                words.add(upper);
+            }
+        }
+        return words;
+    }
+
+    private static String normalizeTicker(String raw) {
+        return raw.replace(".", "-").trim().toUpperCase(Locale.ROOT);
+    }
+
+    private static String firstTicker(Matcher matcher) {
         if (matcher.find()) {
             return matcher.group(1).replace(".", "-").trim().toUpperCase(Locale.ROOT);
         }

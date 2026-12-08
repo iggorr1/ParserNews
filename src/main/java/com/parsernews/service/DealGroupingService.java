@@ -120,8 +120,12 @@ public class DealGroupingService {
         String targetTicker = firstNonBlank(resolvedTargetTicker, group.targetTicker());
 
         // ── Header ──────────────────────────────────────────────────────────
-        String ticker = firstNonBlank(targetTicker, group.buyerTicker(), null);
-        String tickerLabel = (ticker != null && !"UNKNOWN".equalsIgnoreCase(ticker)) ? " <b>$" + ticker + "</b>" : "";
+        // The headline ticker is the target's or none. It used to fall back to the buyer's, which
+        // put the acquirer's symbol at the top of an alert about its target — "$OVV" over a deal
+        // for CSV Midstream, "$SWAG" over one for Harte Hanks. The buyer's ticker is still shown,
+        // on the Buyer line where it says whose it is.
+        String ticker = targetTicker;
+        String tickerLabel = (!isBlank(ticker) && !"UNKNOWN".equalsIgnoreCase(ticker)) ? " <b>$" + ticker + "</b>" : "";
         b.append("📊 <b>M&amp;A Signal</b>").append(tickerLabel).append('\n');
 
         // ── Companies ───────────────────────────────────────────────────────
