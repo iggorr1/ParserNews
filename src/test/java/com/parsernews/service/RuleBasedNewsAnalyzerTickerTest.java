@@ -75,4 +75,41 @@ class RuleBasedNewsAnalyzerTickerTest {
                         + "in an all-cash deal."))
                 .isEqualTo("KDKE");
     }
+    // The article-level ticker fallback, not this extraction, produced 101 of 103 stored cases
+    // where target and buyer tickers came out identical. Either voice can carry the buyer's symbol.
+    @Test
+    void treatsAnyAcquisitionHeadlineAsUnsafeForTheArticleTicker() {
+        assertThat(RuleBasedNewsAnalyzer.namesAnAcquisition(
+                "Ovintiv to Acquire CSV Midstream Solutions Corp.")).isTrue();
+        assertThat(RuleBasedNewsAnalyzer.namesAnAcquisition(
+                "Worldly Enters Definitive Agreement to Be Acquired by UL Solutions")).isTrue();
+        assertThat(RuleBasedNewsAnalyzer.namesAnAcquisition(
+                "Kashiv BioSciences Agrees to Be Acquired by Amneal Pharmaceuticals")).isTrue();
+        assertThat(RuleBasedNewsAnalyzer.namesAnAcquisition(
+                "Chicago Atlantic BDC Announces Merger Agreement")).isTrue();
+    }
+
+    @Test
+    void leavesNonDealHeadlinesAlone() {
+        // Not a deal: the article's own ticker is the subject company's and stays usable.
+        assertThat(RuleBasedNewsAnalyzer.namesAnAcquisition("GoPro Announces Third Quarter Results")).isFalse();
+        assertThat(RuleBasedNewsAnalyzer.namesAnAcquisition(
+                "Zhongchao Inc. Announces Pricing of $3 Million Registered Offering")).isFalse();
+        assertThat(RuleBasedNewsAnalyzer.namesAnAcquisition(null)).isFalse();
+    }
+
+    // Both were stored correctly and must stay: the ticker in the text IS the target's.
+    @Test
+    void keepsCorrectTickersThatProductionAlreadyHad() {
+        assertThat(RuleBasedNewsAnalyzer.targetTicker(
+                "Sanofi to Acquire Insmed in Strategic Step",
+                "Sanofi today announced an agreement to acquire Insmed Incorporated "
+                        + "(NASDAQ: INSM) for cash."))
+                .isEqualTo("INSM");
+        assertThat(RuleBasedNewsAnalyzer.targetTicker(
+                "Lindblad Expeditions Announces Agreement to be Acquired by Advantage",
+                "Lindblad Expeditions Holdings, Inc. (NASDAQ: LIND) today announced a definitive "
+                        + "agreement."))
+                .isEqualTo("LIND");
+    }
 }

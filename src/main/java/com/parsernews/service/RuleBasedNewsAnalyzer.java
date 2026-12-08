@@ -410,6 +410,24 @@ public class RuleBasedNewsAnalyzer {
      * null is the accurate answer and not a loss: the AI review resolves the target name against
      * SEC's company list downstream, which is already the only source for SEC-sourced groups.
      */
+    /** Headline shapes that announce one company buying another, in either voice. */
+    private static final Pattern ACQUISITION_HEADLINE = Pattern.compile(
+            "(?i)\\b(?:to\\s+acquire|to\\s+buy|will\\s+acquire|acquires|buys|acquisition\\s+of"
+                    + "|to\\s+be\\s+acquired|agrees?\\s+to\\s+be\\s+acquired|merger\\s+agreement"
+                    + "|merge[sr]?\\s+with|take[sn]?\\s+private)\\b"
+    );
+
+    /**
+     * True when the headline announces an acquisition, in which case a symbol attached to the
+     * article as a whole is not evidence of the target's identity: it is whichever party the piece
+     * is about, and measurement says that is as often the buyer. Either party may issue the
+     * release — "<buyer> to Acquire <target>" and "<target> to be Acquired by <buyer>" both carried
+     * the buyer's symbol in stored events — so neither voice makes the article-level ticker safe.
+     */
+    static boolean namesAnAcquisition(String headline) {
+        return headline != null && ACQUISITION_HEADLINE.matcher(headline).find();
+    }
+
     static String targetTicker(String headline, String fullText) {
         String text = fullText == null ? "" : fullText;
         Matcher activeVoice = headline == null ? null : ACTIVE_VOICE_ACQUISITION.matcher(headline);
