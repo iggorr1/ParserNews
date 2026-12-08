@@ -2,17 +2,13 @@ package com.parsernews.service;
 
 import com.parsernews.persistence.DealGroupReviewEntity;
 import com.parsernews.persistence.DealGroupReviewRepository;
-import com.parsernews.persistence.ManualReviewStatus;
-import com.parsernews.web.SignalInboxController.UnifiedPriority;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
-import java.time.Instant;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -23,20 +19,20 @@ import static org.mockito.Mockito.when;
 /** Guards the "silence is an outage" rule — see {@link DispatchHealthMonitor}. */
 class DispatchHealthMonitorTest {
     private final DealGroupReviewRepository reviewRepository = mock(DealGroupReviewRepository.class);
-    private final DealGroupingService groupingService = mock(DealGroupingService.class);
+    private final AutoDealGroupDispatchService dispatchService = mock(AutoDealGroupDispatchService.class);
     private final TelegramRuntimeSettingsService telegramSettings =
             mock(TelegramRuntimeSettingsService.class);
     private final AlertNotifier notifier = mock(AlertNotifier.class);
     private final FallbackAnalysisClient analysisClient = mock(FallbackAnalysisClient.class);
 
     private final DispatchHealthMonitor monitor = new DispatchHealthMonitor(
-            reviewRepository, groupingService, telegramSettings, notifier, analysisClient, 24, 12);
+            reviewRepository, dispatchService, telegramSettings, notifier, analysisClient, 24, 12);
 
     @Test
     void warnsWhenNothingWasSentWhileCandidatesAreWaiting() {
         telegramReady();
         when(reviewRepository.findByTgDispatchedAtAfter(any())).thenReturn(List.of());
-        when(groupingService.groups(any(), any(), anyInt())).thenReturn(List.of(highGroup(), highGroup()));
+        when(dispatchService.sendableCandidateCount()).thenReturn(2);
         when(analysisClient.lastPrimaryFailure())
                 .thenReturn("OpenAI request failed: 429 insufficient_quota");
         when(notifier.send(anyString())).thenReturn(AlertNotifier.AlertNotificationResult.sent("OK", ""));
@@ -47,6 +43,7 @@ class DispatchHealthMonitorTest {
         verify(notifier).send(message.capture());
         assertThat(message.getValue())
                 .contains("алертов нет 24 ч")
+                .contains("Готовы к отправке")
                 .contains("insufficient_quota")
                 .contains("2");
     }
@@ -55,11 +52,13 @@ class DispatchHealthMonitorTest {
     void staysQuietWhenThereIsSimplyNothingToSend() {
         telegramReady();
         when(reviewRepository.findByTgDispatchedAtAfter(any())).thenReturn(List.of());
-        when(groupingService.groups(any(), any(), anyInt())).thenReturn(List.of());
+        when(dispatchService.sendableCandidateCount()).thenReturn(0);
 
         monitor.checkDispatchHealth();
 
-        // A quiet weekend produces no candidates: that is not an outage.
+        // A quiet weekend leaves nothing sendable: that is not an outage. The PENDING queue may
+        // still be full of follow-up filings and retired groups, which is exactly why the monitor
+        // asks the dispatcher what it would send instead of counting the queue.
         verify(notifier, never()).send(anyString());
     }
 
@@ -78,7 +77,7 @@ class DispatchHealthMonitorTest {
     void doesNotRepeatTheWarningEveryHour() {
         telegramReady();
         when(reviewRepository.findByTgDispatchedAtAfter(any())).thenReturn(List.of());
-        when(groupingService.groups(any(), any(), anyInt())).thenReturn(List.of(highGroup()));
+        when(dispatchService.sendableCandidateCount()).thenReturn(1);
         when(notifier.send(anyString())).thenReturn(AlertNotifier.AlertNotificationResult.sent("OK", ""));
 
         monitor.checkDispatchHealth();
@@ -106,16 +105,6 @@ class DispatchHealthMonitorTest {
         when(on.enabled()).thenReturn(true);
         when(on.sendAllowed()).thenReturn(true);
         when(telegramSettings.effectiveSettings()).thenReturn(on);
-    }
-
-    /** A real record, not a mock: record accessors are final, so Mockito cannot stub them. */
-    private static DealGroupingService.DealGroupResponse highGroup() {
-        return new DealGroupingService.DealGroupResponse(
-                "sec:0000000001", null, 1L, "Target to be acquired", "Buyer Inc", "Target Inc",
-                "TGT", "0000000001", null, null,
-                UnifiedPriority.HIGH, null, null, null, null,
-                ManualReviewStatus.PENDING, null, null, null, false,
-                List.of(), List.of(), List.of(), Instant.now(), null, null);
     }
 
 }

@@ -31,7 +31,7 @@ public class DispatchHealthMonitor {
     private static final Logger log = LoggerFactory.getLogger(DispatchHealthMonitor.class);
 
     private final DealGroupReviewRepository reviewRepository;
-    private final DealGroupingService dealGroupingService;
+    private final AutoDealGroupDispatchService dispatchService;
     private final TelegramRuntimeSettingsService telegramSettings;
     private final AlertNotifier alertNotifier;
     private final FallbackAnalysisClient analysisClient;
@@ -42,7 +42,7 @@ public class DispatchHealthMonitor {
 
     public DispatchHealthMonitor(
             DealGroupReviewRepository reviewRepository,
-            DealGroupingService dealGroupingService,
+            AutoDealGroupDispatchService dispatchService,
             TelegramRuntimeSettingsService telegramSettings,
             AlertNotifier alertNotifier,
             FallbackAnalysisClient analysisClient,
@@ -50,7 +50,7 @@ public class DispatchHealthMonitor {
             @Value("${auto.dispatch.health.repeat-hours:12}") int repeatHours
     ) {
         this.reviewRepository = reviewRepository;
-        this.dealGroupingService = dealGroupingService;
+        this.dispatchService = dispatchService;
         this.telegramSettings = telegramSettings;
         this.alertNotifier = alertNotifier;
         this.analysisClient = analysisClient;
@@ -82,10 +82,11 @@ public class DispatchHealthMonitor {
             return;
         }
 
-        long waiting = dealGroupingService.groups(ManualReviewStatus.PENDING, null, 50).stream()
-                .filter(g -> g.priority() == UnifiedPriority.HIGH || g.priority() == UnifiedPriority.MEDIUM)
-                .count();
-        if (waiting == 0) {
+        // Ask the dispatcher what it would actually send, rather than measuring the queue: almost
+        // everything that waits there is unsendable by design (follow-up filings, stale news,
+        // groups the AI retired), and counting it reported an outage every quiet weekend.
+        int sendable = dispatchService.sendableCandidateCount();
+        if (sendable == 0) {
             // Nothing to send: quiet, not broken.
             return;
         }
@@ -99,16 +100,16 @@ public class DispatchHealthMonitor {
         String message = """
                 ⚠️ <b>ParserNews: алертов нет %d ч</b>
 
-                В очереди ждут отправки: <b>%d</b> групп (HIGH/MEDIUM).
+                Готовы к отправке: <b>%d</b> групп (прошли все фильтры).
                 Последняя ошибка AI-ревью: %s
 
                 Сбор новостей работает — не отправляется именно алерт. Проверь баланс OpenAI и локальную модель."""
-                .formatted(silenceHours, waiting, aiFailure == null ? "нет" : escape(trim(aiFailure)));
+                .formatted(silenceHours, sendable, aiFailure == null ? "нет" : escape(trim(aiFailure)));
 
         AlertNotifier.AlertNotificationResult result = alertNotifier.send(message);
         lastWarningAt = Instant.now();
-        log.warn("Dispatch silent for {}h with {} candidate(s) waiting — warning sent: {} ({})",
-                silenceHours, waiting, result.sent(), result.status());
+        log.warn("Dispatch silent for {}h with {} sendable candidate(s) — warning sent: {} ({})",
+                silenceHours, sendable, result.sent(), result.status());
     }
 
     private static String trim(String message) {

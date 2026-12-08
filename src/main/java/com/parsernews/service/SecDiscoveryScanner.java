@@ -315,15 +315,16 @@ public class SecDiscoveryScanner {
         );
     }
 
-    private SecMetadataSignal detectMetadataSignal(DiscoveredSecFiling filing) {
+    /** Package-private for tests: the form-and-title rule that sets a filing's priority. */
+    SecMetadataSignal detectMetadataSignal(DiscoveredSecFiling filing) {
         String form = baseForm(filing.form());
         String text = normalize(filing.title() + " " + filing.primaryDocument());
         String amendmentWarning = isAmendment(filing.form())
                 ? "Amendment filing — review for updated deal terms (price, extension, termination)."
                 : null;
-        if (form.equals("SC TO-I") || form.equals("SC TO-T") || containsAny(text, "tender offer", "offer to purchase")) {
-            return new SecMetadataSignal(SecSignalType.TENDER_OFFER, SecSignalPriority.HIGH, "Discovery filing indicates tender offer activity.", amendmentWarning);
-        }
+        // Going private and a merger agreement are checked first, so that a self-tender which is
+        // actually a squeeze-out keeps its HIGH priority through one of them rather than being
+        // demoted as a buyback below.
         if (form.equals("SC 13E3") || containsAny(text, "going private", "go private")) {
             // Schedule 13E-3 is filed specifically for going-private transactions (Rule 13e-3),
             // so treat the form itself as a going-private signal even without the literal phrase.
@@ -331,6 +332,24 @@ public class SecDiscoveryScanner {
         }
         if (containsAny(text, "merger agreement", "agreement and plan of merger", "acquisition agreement")) {
             return new SecMetadataSignal(SecSignalType.MERGER_AGREEMENT, SecSignalPriority.HIGH, "Discovery filing mentions merger/acquisition agreement language.", amendmentWarning);
+        }
+        // An issuer tender offer is the company buying back its OWN shares — the opposite of a
+        // takeover, and for interval funds and BDCs a routine quarterly repurchase. It was sharing
+        // a branch with SC TO-T, the third-party offer, which made it HIGH: 119 of these in 30
+        // days, 99 of them funds, against 15 genuine SC TO-T. They reached Telegram as "M&A Signal"
+        // for Corient Registered Alternatives Fund, New Mountain Private Credit Fund and a
+        // Hyperscale Data self-tender. The self-tenders that do matter are squeeze-outs, and those
+        // are caught above by Schedule 13E-3 or going-private language.
+        //
+        // Checked before the generic tender-offer language below, because a self-tender's own
+        // document is titled "Offer to Purchase" and would otherwise promote itself straight back.
+        if (form.equals("SC TO-I")) {
+            return new SecMetadataSignal(SecSignalType.ROUTINE_FILING, SecSignalPriority.LOW,
+                    "Issuer tender offer (share repurchase by the company itself), not an acquisition.",
+                    amendmentWarning);
+        }
+        if (form.equals("SC TO-T") || containsAny(text, "tender offer", "offer to purchase")) {
+            return new SecMetadataSignal(SecSignalType.TENDER_OFFER, SecSignalPriority.HIGH, "Discovery filing indicates tender offer activity.", amendmentWarning);
         }
         if (form.equals("DEFM14A") || form.equals("PREM14A") || form.equals("SC 14D9")) {
             // Definitive/preliminary merger proxy and tender-offer response — these are confirmed
@@ -521,7 +540,8 @@ public class SecDiscoveryScanner {
     private record ArchiveParts(String cik, String accessionNumber, String primaryDocument) {
     }
 
-    private record SecMetadataSignal(
+    /** Package-private for tests alongside {@link #detectMetadataSignal}. */
+    record SecMetadataSignal(
             SecSignalType type,
             SecSignalPriority priority,
             String summary,

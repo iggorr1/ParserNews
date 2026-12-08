@@ -155,6 +155,70 @@ public class AutoDealGroupDispatchService {
         }
     }
 
+    /** The groups a dispatch run looks at: right priority, not yet sent, past the quality gate. */
+    private List<DealGroupingService.DealGroupResponse> candidateGroups() {
+        List<String> notDispatchedKeys = findNotDispatchedPendingKeys();
+        return dealGroupingService
+                .groups(ManualReviewStatus.PENDING, null, 50)
+                .stream()
+                .filter(g -> g.priority() == UnifiedPriority.HIGH || g.priority() == UnifiedPriority.MEDIUM)
+                .filter(g -> notDispatchedKeys.contains(g.groupKey()) || !g.groupReviewStored())
+                .filter(this::passesQualityGate)
+                .toList();
+    }
+
+    /**
+     * Target CIKs alerted on recently. A deal announced weeks ago keeps producing new SEC filings
+     * (8-K amendments, DEFM14A, SC 14D9), each a distinct group key, so the per-key "already
+     * dispatched" check never fires and the same deal re-alerts long after the price has moved. The
+     * point is to catch a deal once, near the announcement, not on every follow-up filing.
+     */
+    private Set<String> recentlyAlertedTargets() {
+        java.time.Instant cooldownCutoff = java.time.Instant.now().minus(java.time.Duration.ofDays(targetCooldownDays));
+        return reviewRepository.findByTgDispatchedAtAfter(cooldownCutoff).stream()
+                .map(r -> targetCikOf(r.getGroupKey()))
+                .filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.toCollection(java.util.HashSet::new));
+    }
+
+    /**
+     * How many groups the dispatcher would actually try to send right now, applying the same gates
+     * without acting on them.
+     *
+     * <p>The silence monitor needs this rather than the size of the PENDING queue. Most of what
+     * waits there is never sendable — a follow-up filing for a target already alerted on, news past
+     * the freshness limit, a group the AI has retired — so counting the queue made the monitor cry
+     * outage on a quiet weekend: five warnings over 5–7 December while the queue drained from 13 to
+     * 10 without a single dispatch, because those groups were being closed, not blocked. A warning
+     * that fires when nothing is wrong is worse than none, because the one real outage in that run
+     * looked exactly like the four false ones.
+     *
+     * <p>Groups still awaiting review do count: they may yet turn into alerts, so silence while
+     * they sit there is worth reporting.
+     */
+    @Transactional(readOnly = true)
+    public int sendableCandidateCount() {
+        Set<String> recentTargets = recentlyAlertedTargets();
+        java.time.Instant staleCutoff = java.time.Instant.now().minus(java.time.Duration.ofDays(maxDealAgeDays));
+        int sendable = 0;
+        for (DealGroupingService.DealGroupResponse group : candidateGroups()) {
+            if (alreadyDispatched(group.groupKey())) continue;
+            String targetCik = targetCikOf(group.groupKey());
+            if (targetCik != null && recentTargets.contains(targetCik)) continue;
+            if (group.sortInstant() != null && group.sortInstant().isBefore(staleCutoff)) continue;
+
+            DealGroupAiReviewService.AiReviewResponse review = aiReviewService.latest(group.groupKey());
+            AiReviewVerdict verdict = review.verdict();
+            boolean retiredByAi = verdict != null
+                    && TERMINAL_VERDICTS.contains(verdict)
+                    && !isLocalFallback(review.riskFlags());
+            if (retiredByAi) continue;
+
+            sendable++;
+        }
+        return sendable;
+    }
+
     private void doDispatch() {
         if (!openAiSettings.effectiveSettings().enabled() || !openAiSettings.effectiveSettings().configured()) {
             log.warn("Dispatch skipped: OpenAI not enabled/configured");
@@ -165,32 +229,14 @@ public class AutoDealGroupDispatchService {
             return;
         }
 
-        List<String> notDispatchedKeys = findNotDispatchedPendingKeys();
-
-        List<DealGroupingService.DealGroupResponse> candidates = dealGroupingService
-                .groups(ManualReviewStatus.PENDING, null, 50)
-                .stream()
-                .filter(g -> g.priority() == UnifiedPriority.HIGH || g.priority() == UnifiedPriority.MEDIUM)
-                .filter(g -> notDispatchedKeys.contains(g.groupKey()) || !g.groupReviewStored())
-                .filter(this::passesQualityGate)
-                .toList();
+        List<DealGroupingService.DealGroupResponse> candidates = candidateGroups();
 
         if (candidates.isEmpty()) return;
         log.info("Dispatch run: {} candidate(s) after quality gate", candidates.size());
 
         int aiRan = 0, dispatched = 0, autoIgnored = 0, pending = 0, staleIgnored = 0, repeatIgnored = 0;
         java.time.Instant staleCutoff = java.time.Instant.now().minus(java.time.Duration.ofDays(maxDealAgeDays));
-
-        // Target-level de-dupe: a deal announced weeks ago keeps producing new SEC filings (8-K
-        // amendments, DEFM14A, SC 14D9), each a distinct group key, so the per-key "already
-        // dispatched" check never fires and the same deal re-alerts long after the price has moved.
-        // Collect the target CIKs we have alerted on recently and suppress repeats — the point is to
-        // catch a deal once, near the announcement, not on every follow-up filing.
-        java.time.Instant cooldownCutoff = java.time.Instant.now().minus(java.time.Duration.ofDays(targetCooldownDays));
-        Set<String> recentlyAlertedTargets = reviewRepository.findByTgDispatchedAtAfter(cooldownCutoff).stream()
-                .map(r -> targetCikOf(r.getGroupKey()))
-                .filter(java.util.Objects::nonNull)
-                .collect(java.util.stream.Collectors.toCollection(java.util.HashSet::new));
+        Set<String> recentlyAlertedTargets = recentlyAlertedTargets();
 
         for (DealGroupingService.DealGroupResponse group : candidates) {
             if (alreadyDispatched(group.groupKey())) continue;
